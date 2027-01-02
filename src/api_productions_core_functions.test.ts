@@ -851,6 +851,137 @@ describe('CoreFunctions SDP Tests', () => {
       // SSRC 6001 comes from the audio-only SDP answer fixture
       expect(configuredEndpoint!.audio.ssrcs).toContain(6001);
     });
+
+    // ── #479 regression: sync video payload-types[] from the answer ──
+    //
+    // handleAnswerRequest used to write only video['payload-type']
+    // (singular) from the negotiated answer codec, leaving
+    // video['payload-types'] (plural, from the SMB allocation) stale.
+    // SMB's configure parser reads the plural array for video on
+    // post-Feb-2024 builds, so the stale allocation PT could override
+    // the negotiated one. The fix mirrors configureEndpointForWhipWhep:
+    // normalize the main entry id to the negotiated PT and update the
+    // rtx apt accordingly. On the unfixed code the main entry id stays
+    // 100 and apt stays '100', so these assertions fail.
+    test('syncs video payload-types[] to the negotiated PT (#479)', async () => {
+      const confId = await mockSmb.allocateConference(smbUrl, smbKey);
+
+      // Allocation leaves a stale plural array: main VP8 at PT 100,
+      // rtx at PT 101 pointing back to apt=100.
+      const endpoint = createMockEndpointDescription({
+        video: {
+          ssrcs: [],
+          'payload-type': {
+            id: 100,
+            name: 'VP8',
+            clockrate: 90000,
+            parameters: {},
+            'rtcp-fbs': [{ type: 'nack', subtype: '' }]
+          },
+          'payload-types': [
+            {
+              id: 100,
+              name: 'VP8',
+              clockrate: 90000,
+              parameters: {},
+              'rtcp-fbs': [{ type: 'nack', subtype: '' }]
+            },
+            {
+              id: 101,
+              name: 'rtx',
+              clockrate: 90000,
+              parameters: { apt: '100' },
+              'rtcp-fbs': []
+            }
+          ],
+          'rtp-hdrexts': []
+        }
+      });
+
+      // Browser video answer negotiating H264 at PT 98.
+      const videoAnswer = [
+        'v=0',
+        'o=- 345678 3 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0 1 2',
+        'a=fingerprint:sha-256 CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:answerUfrag',
+        'a=ice-pwd:answerPassword',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 UDP 2130706431 192.168.1.200 60000 typ host',
+        'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+        'c=IN IP4 0.0.0.0',
+        'a=rtcp:9 IN IP4 0.0.0.0',
+        'a=ice-ufrag:answerUfrag',
+        'a=ice-pwd:answerPassword',
+        'a=fingerprint:sha-256 CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB',
+        'a=setup:active',
+        'a=mid:1',
+        'a=sendrecv',
+        'a=rtcp-mux',
+        'a=rtpmap:111 opus/48000/2',
+        'a=fmtp:111 minptime=10;useinbandfec=1',
+        'a=ssrc:5001 cname:clientAudio',
+        'a=ssrc:5001 msid:clientStream audio0',
+        'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99',
+        'c=IN IP4 0.0.0.0',
+        'a=rtcp:9 IN IP4 0.0.0.0',
+        'a=ice-ufrag:answerUfrag',
+        'a=ice-pwd:answerPassword',
+        'a=fingerprint:sha-256 CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB',
+        'a=setup:active',
+        'a=mid:2',
+        'a=sendrecv',
+        'a=rtcp-mux',
+        'a=rtpmap:96 VP8/90000',
+        'a=rtpmap:97 rtx/90000',
+        'a=rtpmap:98 H264/90000',
+        'a=rtpmap:99 rtx/90000',
+        'a=fmtp:97 apt=96',
+        'a=fmtp:98 profile-level-id=42e01f;level-asymmetry-allowed=1;packetization-mode=1',
+        'a=fmtp:99 apt=98',
+        'a=rtcp-fb:98 nack',
+        'a=ssrc:7001 cname:clientVideo',
+        'a=ssrc:7001 msid:clientStream video0',
+        'a=ssrc:7002 cname:clientVideo',
+        'a=ssrc:7002 msid:clientStream video0',
+        'a=ssrc-group:FID 7001 7002',
+        ''
+      ].join('\r\n');
+
+      const spy = jest.spyOn(mockSmb, 'configureEndpoint');
+
+      await coreFunctions.handleAnswerRequest(
+        mockSmb,
+        smbUrl,
+        smbKey,
+        confId,
+        'ep-479',
+        endpoint,
+        videoAnswer
+      );
+
+      const configuredEndpoint = spy.mock.calls[0]![3];
+      // Singular field still reflects the negotiated H264 PT (unchanged behaviour).
+      expect(configuredEndpoint!.video!['payload-type']!.id).toBe(98);
+      expect(configuredEndpoint!.video!['payload-type']!.name).toBe('H264');
+
+      // Plural array must now also reflect the negotiated PT.
+      const payloadTypes = configuredEndpoint!.video!['payload-types']!;
+      const mainEntry = payloadTypes.find(
+        (pt) => pt.name.toLowerCase() !== 'rtx'
+      );
+      const rtxEntry = payloadTypes.find(
+        (pt) => pt.name.toLowerCase() === 'rtx'
+      );
+      expect(mainEntry!.id).toBe(98);
+      expect(rtxEntry!.parameters.apt).toBe('98');
+    });
   });
 
   // ══════════════════════════════════════════════════════════════════

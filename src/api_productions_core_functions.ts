@@ -885,6 +885,28 @@ export class CoreFunctions {
             videoPayloadInfo.payloadType;
           endpointDescription.video['rtp-hdrexts'] =
             videoPayloadInfo.rtpHdrexts;
+
+          // Sync payload-types (plural, from allocation) to the negotiated PT
+          // so both fields in the configure body agree. SMB's configure parser
+          // reads payload-types for video on post-Feb-2024 builds, so leaving
+          // the stale allocation PT here lets it override the answer's PT.
+          // Mirrors the payloadTypesArr block in configureEndpointForWhipWhep.
+          const normalizedId = videoPayloadInfo.payloadType.id;
+          const payloadTypesArr = endpointDescription.video['payload-types'];
+          if (payloadTypesArr && payloadTypesArr.length > 0) {
+            const mainEntry = payloadTypesArr.find(
+              (pt) => pt.name.toLowerCase() !== 'rtx'
+            );
+            if (mainEntry) {
+              mainEntry.id = normalizedId;
+            }
+            const rtxEntry = payloadTypesArr.find(
+              (pt) => pt.name.toLowerCase() === 'rtx'
+            );
+            if (rtxEntry?.parameters?.apt !== undefined) {
+              rtxEntry.parameters.apt = String(normalizedId);
+            }
+          }
         }
       }
 
