@@ -109,10 +109,11 @@ const baseOptions = {
   ingestManager: mockIngestManager
 };
 
-const createServer = (reAuthKey?: string) =>
+const createServer = (reAuthKey?: string, whipAuthKey?: string) =>
   api({
     ...baseOptions,
     reAuthKey,
+    whipAuthKey,
     coreFunctions: new CoreFunctions(
       mockProductionManager,
       new ConnectionQueue()
@@ -257,6 +258,82 @@ describe('reAuth api', () => {
     });
 
     expect(response.statusCode).toBe(500);
+  });
+});
+
+// Setting WHIP_AUTH_KEY for external audio equipment (WHIP/WHEP) must not gate
+// the browser app's GET /api/v1/reauth (OI-17 / #480). These tests exercise the
+// full api() builder with both keys wired exactly as src/server.ts wires them,
+// so reauth gating depends only on reAuthKey while WHIP/WHEP gating depends only
+// on whipAuthKey.
+describe('reAuth WHIP key decoupling (#480)', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  // AC1: with a WHIP key set but no reauth key, the web app (which never sends
+  // the WHIP key) can still renew access — reauth is NOT required.
+  test('AC1: allows unauthenticated reauth when only a WHIP key is set', async () => {
+    const fetchMock = mockTokenService();
+    const server = await createServer(undefined, 'whip-secret');
+
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/reauth'
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // AC2: an explicitly configured reauth key is still enforced (security
+  // invariant — must NOT be weakened), even when a WHIP key is also set.
+  test('AC2: still 401 on reauth without the key when REAUTH_AUTH_KEY is set', async () => {
+    const fetchMock = mockTokenService();
+    const server = await createServer('reauth-secret', 'whip-secret');
+
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/reauth'
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.headers['www-authenticate']).toContain('Bearer');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // AC3: the WHIP key still gates the WHIP and WHEP ingest endpoints (security
+  // invariant — must NOT be weakened).
+  test('AC3: WHIP still returns 401 without the WHIP key', async () => {
+    const server = await createServer(undefined, 'whip-secret');
+
+    const response = await server.inject({
+      method: 'POST',
+      url: '/api/v1/whip/123/456/testuser',
+      headers: { 'content-type': 'application/sdp' },
+      payload: 'v=0\r\n'
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.headers['www-authenticate']).toMatch(
+      /Bearer.*realm="whip"/i
+    );
+  });
+
+  test('AC3: WHEP still returns 401 without the WHIP key', async () => {
+    const server = await createServer(undefined, 'whip-secret');
+
+    const response = await server.inject({
+      method: 'POST',
+      url: '/api/v1/whep/123/456/testuser',
+      headers: { 'content-type': 'application/sdp' },
+      payload: 'v=0\r\n'
+    });
+
+    expect(response.statusCode).toBe(401);
   });
 });
 

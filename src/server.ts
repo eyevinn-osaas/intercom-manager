@@ -35,18 +35,43 @@ if (SMB_ADDRESS) {
   }
 }
 
-const REAUTH_AUTH_KEY =
-  process.env.REAUTH_AUTH_KEY ?? process.env.WHIP_AUTH_KEY;
-
-if (process.env.OSC_ACCESS_TOKEN && !REAUTH_AUTH_KEY?.trim()) {
-  const reason =
-    REAUTH_AUTH_KEY === undefined
-      ? 'no REAUTH_AUTH_KEY or WHIP_AUTH_KEY is set'
-      : 'REAUTH_AUTH_KEY/WHIP_AUTH_KEY is set but empty or whitespace only, which disables auth - this is most likely a configuration error';
-  Log().warn(
-    `SECURITY: GET /api/v1/reauth is UNAUTHENTICATED - anyone who can reach this server can obtain a valid OSC service access token. Reason: ${reason}. Set REAUTH_AUTH_KEY to a non-empty secret to require a Bearer token.`
-  );
+// REAUTH_AUTH_KEY intentionally does NOT fall back to WHIP_AUTH_KEY. The WHIP
+// key gates only the WHIP/WHEP ingest endpoints used by external audio
+// equipment; the browser app never sends it. Letting it also gate
+// GET /api/v1/reauth meant that setting a WHIP key broke the web app's access
+// renewal with 401 (OI-17 / #480). The reauth endpoint is therefore protected
+// only when REAUTH_AUTH_KEY is set explicitly.
+export function resolveReAuthKey(
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  return env.REAUTH_AUTH_KEY;
 }
+
+/**
+ * Emit a startup SECURITY warning when GET /api/v1/reauth is left
+ * unauthenticated in an OSC context (OSC_ACCESS_TOKEN set but no usable
+ * REAUTH_AUTH_KEY). The warning fires regardless of whether WHIP_AUTH_KEY is set
+ * — the WHIP key no longer protects reauth (#480) — and never names
+ * WHIP_AUTH_KEY as protection for this endpoint.
+ */
+export function warnIfReauthUnprotected(
+  reAuthKey: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (env.OSC_ACCESS_TOKEN && !reAuthKey?.trim()) {
+    const reason =
+      reAuthKey === undefined
+        ? 'no REAUTH_AUTH_KEY is set'
+        : 'REAUTH_AUTH_KEY is set but empty or whitespace only, which disables auth - this is most likely a configuration error';
+    Log().warn(
+      `SECURITY: GET /api/v1/reauth is UNAUTHENTICATED - anyone who can reach this server can obtain a valid OSC service access token. Reason: ${reason}. Set REAUTH_AUTH_KEY to a non-empty secret to require a Bearer token.`
+    );
+  }
+}
+
+const REAUTH_AUTH_KEY = resolveReAuthKey();
+
+warnIfReauthUnprotected(REAUTH_AUTH_KEY);
 
 if (
   turnCredentialsConfigured(process.env.ICE_SERVERS ?? '') &&
